@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Graph } from "../core/graph.js";
 import type { GraphNode } from "../core/model.js";
-import { computeFsUpdate, fsAdapter, parseJsonPath } from "./fs.js";
+import { NotAuditableError } from "./errors.js";
+import { computeFsUpdate, fsAdapter, isBinaryMedia, markupTextRegions, parseJsonPath } from "./fs.js";
 import type { AdapterContext } from "./types.js";
 
 let root: string;
@@ -67,6 +68,43 @@ describe("fs audit", () => {
     const result = await fsAdapter.apply!(node, ctx(g, { "addon:pro.price.usd": 4.99 }));
     expect(result.ok).toBe(true);
     expect(readFileSync(join(root, "p.tsx"), "utf8")).toBe('const old = "4.99";\nexport const PRICE = "5.99";\n');
+  });
+
+  it("never text-matches binary media: no false drift, no false pass, missing files still reported", async () => {
+    const png = (ascii: string) => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from(ascii, "latin1")]);
+    const g = proGraph(5.99);
+    // the price is drawn in the pixels, not present in the bytes: used to report "missing"
+    writeFileSync(join(root, "shot.png"), png("IDAT\x00\x01garbage"));
+    const shot = artifact(g, "store:shot", { path: "shot.png" }, ["addon:pro.price.usd"]);
+    await expect(fsAdapter.audit(shot, ctx(g, {}))).rejects.toThrow(NotAuditableError);
+    // the bytes happen to contain the old price: used to report "stale" (or pass on the new one)
+    writeFileSync(join(root, "lucky.jpg"), png("4.99 5.99"));
+    const lucky = artifact(g, "store:lucky", { path: "lucky.jpg" }, ["addon:pro.price.usd"]);
+    await expect(fsAdapter.audit(lucky, ctx(g, { "addon:pro.price.usd": 4.99 }))).rejects.toThrow(/binary media.*check it by hand/);
+
+    const gone = artifact(g, "store:gone", { path: "gone.png" }, ["addon:pro.price.usd"]);
+    expect(await fsAdapter.audit(gone, ctx(g, {}))).toEqual([expect.objectContaining({ kind: "missing", message: "file not found: gone.png" })]);
+
+    expect(["a.png", "b.JPEG", "c.webp", "d.mov", "e.pdf"].every(isBinaryMedia)).toBe(true);
+    expect(["a.svg", "b.md", "c.storekit", "d.json"].some(isBinaryMedia)).toBe(false);
+  });
+
+  it("matches only the text content of an SVG, not its attributes or style", async () => {
+    const svg = '<svg width="4.99"><style>.p{opacity:4.99}</style><!-- 4.99 --><text x="5.99">Pro+ $4.99</text></svg>\n';
+    writeFileSync(join(root, "card.svg"), svg);
+    const g = proGraph(5.99);
+    const node = artifact(g, "web:card", { path: "card.svg" }, ["addon:pro.price.usd"]);
+    // x="5.99" is not the price; the text still says 4.99
+    expect(await fsAdapter.audit(node, ctx(g, { "addon:pro.price.usd": 4.99 }))).toEqual([
+      expect.objectContaining({ kind: "stale", fact: "addon:pro.price.usd", where: "card.svg:1" }),
+    ]);
+    const result = await fsAdapter.apply!(node, ctx(g, { "addon:pro.price.usd": 4.99 }));
+    expect(result.ok).toBe(true);
+    expect(readFileSync(join(root, "card.svg"), "utf8")).toBe(svg.replace("Pro+ $4.99", "Pro+ $5.99"));
+    expect(await fsAdapter.audit(node, ctx(g, {}))).toEqual([]);
+
+    const text = "a<b c='>'>d</b><![CDATA[x]]>e";
+    expect(markupTextRegions(text).map((r) => text.slice(r.start, r.end))).toEqual(["a", "'>d", "e"]);
   });
 
   it("parses JSON paths", () => {
@@ -157,6 +195,22 @@ describe("fs apply / revert", () => {
 
     await fsAdapter.revert!(pngResult.undo!, ctx(g, {}));
     expect(existsSync(join(root, "out/og.png"))).toBe(false);
+  });
+
+  it("refuses to find-and-replace in binary media and leaves the file untouched", async () => {
+    const bytes = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.from("Pro+ $4.99", "latin1")]);
+    writeFileSync(join(root, "shot.png"), bytes);
+    const g = proGraph(5.99);
+    const node = artifact(g, "store:shot", { path: "shot.png" }, ["addon:pro.price.usd"]);
+    expect(fsAdapter.canApply!(node)).toBe(false);
+    const result = await fsAdapter.apply!(node, ctx(g, { "addon:pro.price.usd": 4.99 }));
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/binary media/);
+    expect(readFileSync(join(root, "shot.png")).equals(bytes)).toBe(true);
+
+    const rendered = artifact(g, "web:og", {}, [], { template: "tpl/og.svg", templateOut: "out/og.png" });
+    expect(fsAdapter.canApply!(rendered)).toBe(true);
+    expect(fsAdapter.canApply!(artifact(g, "web:doc", { path: "doc.md" }, []))).toBe(true);
   });
 
   it("refuses paths outside the root", async () => {
