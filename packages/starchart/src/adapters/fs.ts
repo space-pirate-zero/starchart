@@ -5,6 +5,7 @@ import pixelmatch from "pixelmatch";
 import { PNG } from "pngjs";
 import type { GraphNode } from "../core/model.js";
 import { resolveInRoot } from "../paths.js";
+import { NotAuditableError } from "./errors.js";
 import { unsafeRegexReason } from "../regex-safety.js";
 import { renderOgBuffer } from "../render/og.js";
 import { escapeFor, renderTemplate } from "../render/template.js";
@@ -27,6 +28,9 @@ import type { Adapter, AdapterContext, ApplyResult, Diff, UndoRecord } from "./t
  *
  * Embedded facts are found and replaced as whole tokens. Artifacts with a template (`renders:
  * { template, with, out }`) are regenerated from it; an .svg template targeting a .png is rasterized.
+ * In an .svg only the text between tags is matched, not attributes or markup. Binary media (images,
+ * video, audio, PDF) is never text-matched: audit checks the file exists and skips its facts, and
+ * apply refuses it (it can only be regenerated from a template).
  */
 
 export interface FsUpdate {
@@ -57,6 +61,30 @@ const templateOf = (node: GraphNode): string | undefined =>
   typeof node.meta?.template === "string" ? node.meta.template : undefined;
 
 const kindOf = (path: string): FsUpdate["kind"] => (/\.png$/i.test(path) ? "png" : /\.svg$/i.test(path) ? "svg" : "text");
+
+const BINARY_MEDIA = /\.(png|jpe?g|gif|webp|avif|heic|heif|tiff?|bmp|ico|pdf|mp4|m4v|mov|webm|mp3|m4a|aac|wav)$/i;
+
+/** Files whose bytes are not text: facts shown in them cannot be found by matching. */
+export const isBinaryMedia = (path: string): boolean => BINARY_MEDIA.test(path);
+
+const MARKUP = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<(style|script)\b[\s\S]*?<\/\1\s*>|<[^>]*>/gi;
+
+/** The spans of an SVG (or any XML) that are text content: everything outside tags, comments, CDATA, style and script. */
+export function markupTextRegions(text: string): Span[] {
+  const regions: Span[] = [];
+  let at = 0;
+  MARKUP.lastIndex = 0;
+  for (let m = MARKUP.exec(text); m; m = MARKUP.exec(text)) {
+    if (m.index > at) regions.push({ start: at, end: m.index });
+    at = m.index + m[0].length;
+  }
+  if (at < text.length) regions.push({ start: at, end: text.length });
+  return regions;
+}
+
+/** Regions to match in: the selector's, else an SVG's text content, else the whole file. */
+const regionsFor = (path: string, text: string, selector: Selector): Span[] | undefined =>
+  selector.type === "regex" ? regexRegions(text, selector.pattern) : kindOf(path) === "svg" ? markupTextRegions(text) : undefined;
 
 // ---------------------------------------------------------------- selectors
 
@@ -154,6 +182,9 @@ async function auditEmbedded(node: GraphNode, ctx: AdapterContext): Promise<Diff
   if (!existsSync(abs)) {
     return [{ artifact: node.id, kind: "missing", message: `file not found: ${path}`, where: path }];
   }
+  if (isBinaryMedia(path)) {
+    throw new NotAuditableError(`${path} is binary media: the facts it shows cannot be read from its bytes; check it by hand`);
+  }
   const text = await readFile(abs, "utf8");
   const facts = leafFacts(ctx.graph, node.id, [...EDGES]);
   const selector = parseSelector(node.binding?.selector);
@@ -175,7 +206,7 @@ async function auditEmbedded(node: GraphNode, ctx: AdapterContext): Promise<Diff
     text,
     facts,
     previous: ctx.previousValues,
-    regions: selector.type === "regex" ? regexRegions(text, selector.pattern) : undefined,
+    regions: regionsFor(path, text, selector),
     where: (i) => `${path}:${lineOf(text, i)}`,
     whereMissing: path,
   });
@@ -254,6 +285,9 @@ export async function computeFsUpdate(node: GraphNode, ctx: AdapterContext): Pro
   }
 
   if (!before) return { path, kind, before, after: Buffer.alloc(0), changes: [], error: `file not found: ${path}` };
+  if (isBinaryMedia(path)) {
+    return { path, kind, before, after: before, changes: [], error: `${path} is binary media: re-create it by hand, or render it from a template` };
+  }
   const text = before.toString("utf8");
   const facts = leafFacts(ctx.graph, node.id, [...EDGES]);
   const plan = planReplacements(facts, ctx.previousValues);
@@ -302,7 +336,7 @@ export async function computeFsUpdate(node: GraphNode, ctx: AdapterContext): Pro
     afterText = text.endsWith("\n") ? `${serialized}\n` : serialized;
     scope = scalarText(updated);
   } else {
-    const regions = selector.type === "regex" ? regexRegions(text, selector.pattern) : undefined;
+    const regions = regionsFor(path, text, selector);
     const r = applyReplacements(text, plan.replacements, regions);
     afterText = r.text;
     byFact = r.byFact;
@@ -324,6 +358,16 @@ export async function computeFsUpdate(node: GraphNode, ctx: AdapterContext): Pro
 export const fsAdapter: Adapter = {
   id: "fs",
   capabilities: { read: true, write: true, dryRun: true, rollback: true },
+
+  /** Binary media is written only by rendering a template; facts burned into it are updated by hand. */
+  canApply(node) {
+    if (templateOf(node)) return true;
+    try {
+      return !isBinaryMedia(bindingPath(node));
+    } catch {
+      return true;
+    }
+  },
 
   async audit(node, ctx) {
     return templateOf(node) ? auditTemplate(node, ctx) : auditEmbedded(node, ctx);

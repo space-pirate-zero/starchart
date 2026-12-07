@@ -1,4 +1,4 @@
-import { errorMessage, isMissingCredentials } from "../adapters/errors.js";
+import { errorMessage, isMissingCredentials, isNotAuditable } from "../adapters/errors.js";
 import { getAdapter } from "../adapters/registry.js";
 import { checkPrice, stripeKey } from "../adapters/stripe.js";
 import type { Diff } from "../adapters/types.js";
@@ -55,7 +55,7 @@ export async function auditProject(project: Project, opts: AuditOptions = {}): P
       report.checked.push(node.id);
       report.diffs.push(...diffs);
     } catch (e) {
-      if (isMissingCredentials(e)) report.skipped.push({ artifact: node.id, reason: e.message });
+      if (isMissingCredentials(e) || isNotAuditable(e)) report.skipped.push({ artifact: node.id, reason: e.message });
       else report.errors.push({ artifact: node.id, adapter: adapterId, error: errorMessage(e) });
     }
   });

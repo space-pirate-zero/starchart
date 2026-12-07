@@ -5,6 +5,8 @@
 - `apply --dry-run` now refuses codegen `out` paths outside the project, like a real apply.
 - Warn when a code-authority fact points at a redacted (secret-looking) symbol.
 - The repo is pnpm-only: `npm install` at the workspace root fails with EBADENGINE.
+- **fs no longer text-matches images.** Binary media (PNG, JPEG, WebP, HEIC, PDF, video, audio…) bound to fs was audited by matching facts against its raw bytes, so screenshots reported false drift (`does not contain "0.99"`) or passed by chance. Audit now checks the file exists and skips its facts with a reason; `apply` refuses to patch it and plans it as manual. Media rendered from a template is unchanged.
+- In an `.svg`, fs matches and replaces only text content, never attributes, `<style>`, `<script>` or comments.
 
 ## 0.1.1 — 2026-09-30
 
