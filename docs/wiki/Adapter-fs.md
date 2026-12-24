@@ -41,6 +41,23 @@ error web:pricing-page [fs] unsafe regex selector: nested quantifier (e.g. (a+)+
 
 The check is a heuristic that catches the common catastrophic shapes. It is not a proof that a pattern runs in linear time, so keep selectors simple. The same screen applies to rule `value.pattern` ([Rules Engine](Rules-Engine)).
 
+### SVG and binary media
+
+The file's extension narrows matching further:
+
+| File | Scope |
+|---|---|
+| `.svg` | Only text content: what sits between tags. Attributes (`width="22"`), `<style>`, `<script>`, comments and CDATA are never matched or rewritten. A `regex:` selector overrides this. |
+| Binary media: `.png`, `.jpg`/`.jpeg`, `.gif`, `.webp`, `.avif`, `.heic`/`.heif`, `.tif`/`.tiff`, `.bmp`, `.ico`, `.pdf`, `.mp4`, `.m4v`, `.mov`, `.webm`, `.mp3`, `.m4a`, `.aac`, `.wav` | Never text-matched. A price drawn into a screenshot isn't in its bytes, and a short value like `22` can turn up in compressed data by chance, so matching would give both false drift and false passes. |
+
+Bind screenshots and other media anyway. `audit` checks that the file exists and lists it as skipped, with a reason, instead of judging the facts it shows:
+
+```text
+skip  appstore:iap-review/collection.estate: AppStore/iap/review/collection.estate.png is binary media: the facts it shows cannot be read from its bytes; check it by hand
+```
+
+An `embeds` edge from a media artifact (`schema:ImageObject`, `schema:VideoObject`, …) plans as `manual` ("value is burned into media"). `apply` refuses to patch binary media and `canApply` is false for it, so a `mirrors` edge plans as `manual` too. Media rendered from a template (below) is the exception: it is regenerated and audited pixel by pixel.
+
 Use a selector when the same number means two things in one file. That is exactly the situation where STARCHART refuses to guess (see [Safety refusals](#safety-refusals)).
 
 ### Path containment
@@ -114,6 +131,7 @@ Other outcomes:
 | Situation | Diff |
 |---|---|
 | File doesn't exist | `missing`: `file not found: <path>` |
+| File is binary media (and exists) | skipped: `<path> is binary media: …; check it by hand` |
 | JSON selector path not found | `missing`: `JSON path $.x not found` |
 | File isn't valid JSON (with a `json:` selector) | thrown, reported under audit **errors** |
 
@@ -161,6 +179,7 @@ fs refuses rather than corrupt a file. Each refusal fails the step (and stops th
 | **Ambiguous old value.** The old value is also the current value of another fact on this artifact. | `ambiguous: old value 4.99 of addon:pro.price.usd is also the current value of addon:pro.price.eur; add a selector to the binding` |
 | **Unplaceable list items.** A list grew and the new items have no old counterpart to replace. | `cannot place new item(s) "c" (fact:x) by find-and-replace; edit <path> manually, then "starchart ack <id>"` |
 | **Old value not found.** | `could not find old value 4.99 of addon:pro.price.usd in <path>` (plus `(within selector)` when one is set) |
+| **Binary media without a template.** | `<path> is binary media: re-create it by hand, or render it from a template` |
 | File missing, bad selector, bad JSON, JSON path not found | the corresponding message |
 
 The ambiguity case is real. The demo's `addon:pro.price` is `{usd: 4.99, eur: 4.99}`. An artifact that embeds the whole `addon:pro.price` container and then sees `usd` move to 5.99 cannot know which `4.99` is the dollar price. Bind it with a selector, or embed `addon:pro.price.usd` only (which is what the demo does).

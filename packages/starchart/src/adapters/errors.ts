@@ -9,6 +9,19 @@ export class MissingCredentialsError extends Error {
   }
 }
 
+/**
+ * Thrown when an adapter can reach an artifact but cannot check its facts (text burned into an
+ * image); audit lists it as skipped with this reason instead of guessing.
+ */
+export class NotAuditableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NotAuditableError";
+  }
+}
+
+export const isNotAuditable = (e: unknown): e is NotAuditableError => e instanceof NotAuditableError;
+
 export const isMissingCredentials = (e: unknown): e is MissingCredentialsError => e instanceof MissingCredentialsError;
 
 /** Error text for any thrown value. */

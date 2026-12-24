@@ -125,6 +125,25 @@ describe("audit", () => {
   });
 });
 
+describe("audit of binary media", () => {
+  it("skips the facts in a bound screenshot with a reason, and plans it as manual", async () => {
+    write(
+      ".starchart/artifacts/media.yaml",
+      "artifacts:\n  - id: store:shot\n    type: schema:ImageObject\n    binding: { adapter: fs, path: shots/pro.png }\n    embeds: [addon:pro.price.usd]\n",
+    );
+    write("shots/pro.png", "\x89PNG\r\n\x1a\n4.99");
+    const project = await lockedProjectWithPriceChange();
+    const report = await auditProject(project, { env: {}, fetch: fakeStripe().fetch, ids: ["store:shot"] });
+    expect(report.diffs).toEqual([]);
+    expect(report.errors).toEqual([]);
+    expect(report.checked).toEqual([]);
+    expect(report.skipped).toEqual([{ artifact: "store:shot", reason: expect.stringMatching(/shots\/pro.png is binary media/) }]);
+
+    const plan = planFromLock(project);
+    expect(plan.steps.find((s) => s.item.id === "store:shot")?.item.class).toBe("manual");
+  });
+});
+
 describe("apply → revert", () => {
   it("syncs Stripe and files, rewrites the YAML binding, journals, re-locks, and reverts", async () => {
     const project = await lockedProjectWithPriceChange();
